@@ -433,23 +433,56 @@ def extract_all_segments(
 # -------- Lossless concat ----------------------------------------------------
 
 
-def concat_segments(segment_paths: list[Path], out_path: Path, edit_dir: Path) -> None:
-    """Lossless concat via the concat demuxer. No re-encode."""
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    concat_list = edit_dir / "_concat.txt"
-    concat_list.write_text("".join(f"file '{p.resolve()}'\n" for p in segment_paths))
+def segment_seconds(path: Path) -> float:
+    """How long a cut piece's PICTURE lasts: frames / rate. Its audio track runs a little longer (AAC padding)."""
+    n, rate = _picture_frames(path)
+    return n / float(rate)
 
-    cmd = [
-        "ffmpeg", "-y",
-        "-f", "concat", "-safe", "0",
-        "-i", str(concat_list),
-        "-c", "copy",
-        "-movflags", "+faststart",
-        str(out_path),
-    ]
+
+def _picture_frames(path: Path) -> tuple[int, Fraction]:
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries",
+                          "stream=nb_read_packets,r_frame_rate", "-of", "json", str(path)],
+                         capture_output=True, text=True, check=True).stdout
+    s = json.loads(out)["streams"][0]
+    return int(s["nb_read_packets"]), Fraction(s["r_frame_rate"])
+
+
+def concat_segments(segment_paths: list[Path], out_path: Path, edit_dir: Path) -> None:
+    """Join the pieces: the picture is copied (no re-encode), the sound is rebuilt as one track.
+
+    Copying the sound too made the voice drift later at every cut (~18 ms each): a piece's AAC track is padded past
+    its picture, and the padding plays. So each piece's sound is decoded, cut or padded with silence to exactly its
+    picture's length, and the whole track is encoded once."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    rate, frame_bytes = 48000, 4                       # 16-bit stereo
+    pcm, clock, written = edit_dir / "_concat.pcm", Fraction(0), 0
+    lines, heard = [], False
+    with open(pcm, "wb") as f:
+        for p in segment_paths:
+            n, fps = _picture_frames(p)
+            clock += n / fps
+            want = round(clock * rate) - written       # from the running total, so rounding never adds up
+            probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index",
+                                    "-of", "csv=p=0", str(p)], capture_output=True, text=True, check=True).stdout
+            data = b""
+            if probe.strip():
+                heard = True
+                data = subprocess.run(["ffmpeg", "-v", "error", "-i", str(p), "-vn", "-ac", "2", "-ar", str(rate),
+                                       "-f", "s16le", "-"], check=True, capture_output=True).stdout
+            f.write(data[:want * frame_bytes].ljust(want * frame_bytes, b"\0"))
+            written += want
+            lines.append(f"file '{p.resolve()}'\nduration {float(n / fps):.6f}\n")
+    concat_list = edit_dir / "_concat.txt"
+    concat_list.write_text("".join(lines), encoding="utf-8")
+
+    cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list)]
+    if heard:
+        cmd += ["-f", "s16le", "-ar", str(rate), "-ac", "2", "-i", str(pcm), "-map", "1:a", "-c:a", "aac", "-b:a", "256k"]
+    cmd += ["-map", "0:v", "-c:v", "copy", "-movflags", "+faststart", str(out_path)]
     print(f"concat → {out_path.name}")
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     concat_list.unlink(missing_ok=True)
+    pcm.unlink(missing_ok=True)
 
 
 # -------- Master SRT (Rule 5) ------------------------------------------------
@@ -1372,8 +1405,8 @@ def main() -> None:
         base_name = "base.mp4"
     base_path = edit_dir / base_name
     concat_segments(segment_paths, base_path, edit_dir)
-    # the concat demuxer places each segment after the previous file's real length
-    seg_durations = [probe_duration(p) for p in segment_paths]
+    # captions, overlays and masks run on the picture's own clock
+    seg_durations = [segment_seconds(p) for p in segment_paths]
 
     # 3. Subtitles: build if requested, resolve final path
     subs_path: Path | None = None
