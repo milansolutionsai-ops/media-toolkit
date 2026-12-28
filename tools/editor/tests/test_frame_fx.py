@@ -78,6 +78,11 @@ class FilterTextTests(unittest.TestCase):
         self.assertIn("1.18", z)
         self.assertEqual(render.bg_zoom_expr([]), "1")
 
+    def test_person_drop_holds_each_window_to_its_last_frame(self):
+        x = render.person_y_expr([(0.0, 2.0, 120), (2.0, 3.0, 0), (3.0, 4.5, 60)], 30)
+        self.assertEqual(x, "if(between(n,91,135),60,if(between(n,1,60),120,0))")
+        self.assertEqual(render.person_y_expr([], 30), "0")
+
     def test_sfx_gain_sits_under_the_voice(self):
         # an SFX whose loudest moment is -15 LUFS, voice at -25 LUFS, wanted 12 dB under: -22 dB of gain
         self.assertAlmostEqual(render.sfx_gain(voice_lufs=-25.0, sfx_peak_lufs=-15.0, rel_db=-12), -22.0)
@@ -167,6 +172,18 @@ class RenderTests(unittest.TestCase):
                              "crop=1:1:80:280,format=rgb24", "-f", "rawvideo", "-"], capture_output=True).stdout
         self.assertGreater(px[2], 150)       # the bottom strip is the fill colour (blue), not the graphic
         self.assertAlmostEqual(vdur(out), 4.0, delta=0.1)
+
+    def test_person_drop_lowers_the_person_only_in_its_window(self):
+        out = self.d / "drop.mp4"
+        render.build_final_composite(self.base, [], None, out, self.d,
+                                     background={"file": str(self.bg), "mask": str(self.mask),
+                                                 "drops": [(1.0, 2.0, 80)]})
+        def top_left(frame):   # is the backdrop (green well above red) showing above the person?
+            px = subprocess.run(["ffmpeg", "-v", "error", "-i", str(out), "-vf",
+                                 f"select=eq(n\\,{frame}),crop=20:20:20:20,format=rgb24", "-frames:v", "1",
+                                 "-f", "rawvideo", "-"], capture_output=True).stdout
+            return px[1] > px[0] + 80
+        self.assertEqual([top_left(f) for f in (29, 30, 59, 60)], [False, True, True, False])
 
     def test_background_swap_puts_the_person_over_the_backdrop(self):
         out = self.d / "bg.mp4"

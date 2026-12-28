@@ -794,6 +794,17 @@ def bg_zoom_expr(windows: list[tuple[float, float, float]], fps: float = 30) -> 
     return z
 
 
+def person_y_expr(windows: list[tuple[float, float, float]], fps: float = 30) -> str:
+    """Overlay y for the person layer: pushed down by `dy` px inside each (start, end, dy) window, else 0.
+    More headroom without a re-shoot; works because the backdrop is a separate layer. Frame-indexed like the zoom,
+    but overlay's `n` is 1 on the first frame (measured 2026-12-28: 0-based windows landed a frame early)."""
+    y = "0"
+    for a, b, dy in windows:
+        if dy:
+            y = f"if(between(n,{round(a * fps) + 1},{round(b * fps)}),{dy:g},{y})"
+    return y
+
+
 def bubble_layer(current: str, out_main: str, out_bubble: str, e: dict, n: int) -> list[str]:
     """Picture-in-picture: a round crop of the footage (crop [x, y, side]) scaled to `size`, made from the frames
     before any overlay so it can sit on top of a full-frame insert graphic."""
@@ -1183,6 +1194,7 @@ def build_final_composite(
                             + "".join(f"[p{i}]" for i in range(uses)))
         current = "[pbase]"
     person = iter(f"[p{i}]" for i in range(uses))
+    drop = person_y_expr((background or {}).get("drops") or [], fps)
     # Background swap: backdrop image under the person
     if background:
         inputs += ["-loop", "1", "-framerate", str(fps), "-i", str(resolve_path(str(background["file"]), edit_dir))]
@@ -1200,7 +1212,7 @@ def build_final_composite(
                 filter_parts.append(f"{cur_bg}[a{idx}]overlay=0:0:enable='between(t,{t0:.3f},"
                                     f"{t0 + float(ov['duration']):.3f})'[bh{idx}]")
                 cur_bg = f"[bh{idx}]"
-        filter_parts.append(f"{cur_bg}{next(person)}overlay=0:0:eof_action=pass[bgc]")
+        filter_parts.append(f"{cur_bg}{next(person)}overlay=0:'{drop}':eof_action=pass[bgc]")
         current = "[bgc]"
     # Text behind the head: title on the picture, then the person back on top
     if hook_cut:
@@ -1210,7 +1222,7 @@ def build_final_composite(
                                              float(hook_behind.get("top", 0.17)), bool(hook_behind.get("fill")),
                                              bool(hook_behind.get("shadow")), hook_behind.get("font_file"),
                                              float(hook_behind.get("em", 0.62))))
-        filter_parts.append(f"[hbt]{next(person)}overlay=0:0:eof_action=pass:enable='between(t,0,{secs:.3f})'[hb]")
+        filter_parts.append(f"[hbt]{next(person)}overlay=0:'{drop}':eof_action=pass:enable='between(t,0,{secs:.3f})'[hb]")
         current = "[hb]"
 
     # Frame effects on the footage, before graphics go on top
@@ -1430,6 +1442,10 @@ def main() -> None:
         total = starts[-1]
         engine = edl["background"].get("matting", "u2net")
         background = {"file": edl["background"]["file"],
+                      # drops: [{"range": i, "dy": px, "from"?: s, "to"?: s}], the person lower in that range = more headroom
+                      "drops": [(starts[d["range"]] + d.get("from", 0),
+                                 starts[d["range"]] + d["to"] if "to" in d else starts[d["range"] + 1], d["dy"])
+                                for d in edl["background"].get("drops") or []],
                       "mask": make_cutout(base_path, total, edit_dir,
                                           mask_key(edl["ranges"], edl.get("reframe"), total, engine), engine)}
     hook_behind = None
