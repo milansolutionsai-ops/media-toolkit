@@ -55,3 +55,26 @@ class Trim(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_trim_to_aligns_when_the_tag_is_on_both_ends(tmp_path):
+    """2026-12-28: the free plan put a tag before AND after; trimming the whole surplus from the front lost 3.4 s of voice."""
+    import wave
+    import numpy as np
+    rng = np.random.default_rng(1)
+    def noise(sec):
+        return rng.normal(0, 1, int(sec * 16000)) * np.repeat(rng.uniform(0, 1, int(sec * 10)), 1600)[:int(sec * 16000)]
+    def save(path, x):
+        with wave.open(str(path), "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+            w.writeframes((x / np.abs(x).max() * 20000).astype(np.int16).tobytes())
+    voice = noise(20)
+    src, out = tmp_path / "in.wav", tmp_path / "out.wav"
+    save(src, voice)
+    save(out, np.concatenate([noise(4), voice * 0.7 + rng.normal(0, 0.05, len(voice)), noise(3)]))
+    auphonic.trim_to(src, out)
+    with wave.open(str(out)) as w:
+        got = np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(float)
+    assert abs(len(got) - len(voice)) <= 32
+    n = min(len(got), len(voice))
+    assert np.corrcoef(got[:n], voice[:n])[0, 1] > 0.9

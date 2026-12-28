@@ -91,13 +91,29 @@ def _dur(path: Path) -> float:
                                  str(path)], capture_output=True, text=True, check=True).stdout)
 
 
+def _pcm(path: Path, rate: int = 8000):
+    import numpy as np
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-ar", str(rate), "-f", "s16le", "-"],
+                         capture_output=True, check=True).stdout
+    return np.frombuffer(raw, np.int16).astype(float)
+
+
+def _voice_start(src: Path, out: Path, rate: int = 8000) -> float:
+    """Where SRC's audio begins inside OUT (seconds), by cross-correlation."""
+    import numpy as np
+    x, y = _pcm(src, rate), _pcm(out, rate)
+    n = 1 << (len(x) + len(y)).bit_length()
+    c = np.fft.irfft(np.fft.rfft(y - y.mean(), n) * np.conj(np.fft.rfft(x - x.mean(), n)), n)
+    return int(np.argmax(c[:max(1, len(y) - len(x) + rate // 10)])) / rate
+
+
 def trim_to(src: Path, out: Path) -> Path:
-    """Cut the free plan's spoken tag, which is PREPENDED: drop OUT's extra length from the start, so the
-    voice stays in sync with the source picture and the last line is kept."""
+    """Cut the free plan's spoken tag. It can sit before the voice, after it, or both (both since 2026-12),
+    so find where the voice really starts instead of assuming: the picture has to stay in sync."""
     keep, extra = _dur(src), _dur(out) - _dur(src)
     if extra > 0.05:
         tmp = out.with_name(out.stem + ".trim" + out.suffix)
-        subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{extra:.3f}", "-i", str(out), "-t", f"{keep:.3f}",
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{_voice_start(src, out):.4f}", "-i", str(out), "-t", f"{keep:.3f}",
                         str(tmp)], check=True)
         tmp.replace(out)
     return out
